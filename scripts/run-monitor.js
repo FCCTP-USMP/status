@@ -1,8 +1,10 @@
+import fs from 'node:fs';
 import { SERVICES } from '../src/services.js';
 
 const isDryRun = process.argv.includes('--dry-run') || process.argv.includes('--preview');
 const targetUrl = process.env.WORKER_URL || 'https://fcctp-status.fcctp.workers.dev';
 const token = process.env.MONITOR_SECRET;
+const timeoutMs = parseInt(process.env.MONITOR_TIMEOUT_MS || '20000', 10); // 20s por defecto, configurable
 
 if (!token && !isDryRun) {
   console.error('Error: MONITOR_SECRET es requerido para autenticarse con el Worker.');
@@ -30,7 +32,6 @@ async function mapConcurrent(items, limit, fn) {
 
 async function checkService(service) {
   const maxAttempts = 3;
-  const timeoutMs = 10000; // 10 segundos de timeout por intento
   let lastResult = null;
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
@@ -54,6 +55,11 @@ async function checkService(service) {
       const statusText = response.statusText ? ` ${response.statusText}` : '';
       const error = isUp ? null : `HTTP ${statusCode}${statusText}`;
 
+      // Cancelar stream del cuerpo para liberar socket y memoria de inmediato
+      try {
+        await response.body?.cancel();
+      } catch {}
+
       lastResult = { url: service.url, name: service.name, isUp, latency, statusCode, error };
 
       if (isUp) {
@@ -62,11 +68,25 @@ async function checkService(service) {
       console.log(`[Intento ${attempt}/${maxAttempts}] ${service.name} respondió con código ${statusCode} (${error})`);
     } catch (err) {
       const latency = Date.now() - start;
-      const isTimeout = err.name === 'TimeoutError' || err.name === 'AbortError';
       const cause = err.cause;
-      const errorMsg = isTimeout
-        ? `ETIMEDOUT (${timeoutMs / 1000}s)`
-        : (cause?.code || cause?.message || err.message || err.code || 'Error de red');
+      const code = cause?.code || err.code;
+      const isTimeout =
+        err.name === 'TimeoutError' ||
+        err.name === 'AbortError' ||
+        code === 'UND_ERR_CONNECT_TIMEOUT';
+
+      let errorMsg;
+      if (isTimeout) {
+        errorMsg = `ETIMEDOUT (${timeoutMs / 1000}s)`;
+      } else if (code === 'CERT_HAS_EXPIRED') {
+        errorMsg = 'SSL_EXPIRED (Certificado vencido)';
+      } else if (code === 'UNABLE_TO_VERIFY_LEAF_SIGNATURE' || code === 'DEPTH_ZERO_SELF_SIGNED_CERT') {
+        errorMsg = 'SSL_UNTRUSTED (Certificado no confiable)';
+      } else if (code === 'ERR_TLS_CERT_ALTNAME_INVALID') {
+        errorMsg = 'SSL_DOMAIN_MISMATCH (Dominio incorrecto en SSL)';
+      } else {
+        errorMsg = cause?.code || cause?.message || err.message || err.code || 'Error de red';
+      }
 
       lastResult = {
         url: service.url,
@@ -76,7 +96,7 @@ async function checkService(service) {
         statusCode: null,
         error: errorMsg,
       };
-      console.log(`[Intento ${attempt}/${maxAttempts}] Fallo de red en ${service.name}: ${lastResult.error}`);
+      console.log(`[Intento ${attempt}/${maxAttempts}] Fallo en ${service.name}: ${lastResult.error}`);
     }
 
     if (attempt < maxAttempts) {
@@ -110,6 +130,39 @@ async function checkServiceWithLane(service) {
   return checkService(service);
 }
 
+// Genera tabla Markdown en el resumen de GitHub Actions si corre en ese entorno
+function writeGitHubStepSummary(results, launchDate, durationSecs) {
+  const summaryPath = process.env.GITHUB_STEP_SUMMARY;
+  if (!summaryPath) return;
+
+  const upCount = results.filter((r) => r.isUp).length;
+  const downCount = results.length - upCount;
+  const formattedDate = launchDate.toLocaleString('es-PE', { timeZone: 'America/Lima' });
+
+  let md = `## 📊 Reporte de Monitoreo de Servicios\n\n`;
+  md += `- **Lanzamiento (Hora Perú):** ${formattedDate}\n`;
+  md += `- **Duración:** ${durationSecs}s\n`;
+  md += `- **Estado general:** ${downCount === 0 ? '🟢 Todos los servicios operativos' : `🔴 ${downCount} servicio(s) caído(s)`}\n`;
+  md += `- **Servicios activos:** ${upCount} de ${results.length}\n\n`;
+
+  md += `| Servicio | Estado | Código | Latencia | Detalle |\n`;
+  md += `| :--- | :---: | :---: | :---: | :--- |\n`;
+
+  for (const r of results) {
+    const badge = r.isUp ? '🟢 UP' : '🔴 DOWN';
+    const code = r.statusCode ? `\`${r.statusCode}\`` : '-';
+    const latency = `${r.latency}ms`;
+    const detail = r.error ? `\`${r.error}\`` : '-';
+    md += `| [${r.name}](${r.url}) | ${badge} | ${code} | ${latency} | ${detail} |\n`;
+  }
+
+  try {
+    fs.appendFileSync(summaryPath, md + '\n');
+  } catch (e) {
+    console.error('No se pudo escribir en GITHUB_STEP_SUMMARY:', e.message);
+  }
+}
+
 async function run() {
   const startDate = new Date();
   const timestamp = startDate.toISOString();
@@ -129,12 +182,15 @@ async function run() {
   // Limitar concurrencia general a 4 peticiones en paralelo
   const CONCURRENCY_LIMIT = 4;
   const results = await mapConcurrent(SERVICES, CONCURRENCY_LIMIT, checkServiceWithLane);
+  const elapsedSeconds = ((Date.now() - startDate.getTime()) / 1000).toFixed(2);
+
+  // Escribir en GitHub Step Summary si está presente
+  writeGitHubStepSummary(results, startDate, elapsedSeconds);
 
   if (isDryRun) {
-    const elapsedSeconds = ((Date.now() - startDate.getTime()) / 1000).toFixed(2);
     console.log('\n================== PREVIEW / DRY RUN ==================');
     console.log(`🚀 Fecha y hora de lanzamiento: ${formattedLaunch} (Hora Perú)`);
-    console.log(`⏱️  Duración total del chequeo:  ${elapsedSeconds}s`);
+    console.log(`⏱️  Duración total del chequeo:  ${elapsedSeconds}s (Timeout máx: ${timeoutMs / 1000}s)`);
     console.log(`📊 Total servicios:              ${results.length}`);
     console.log(`🟢 Activos (UP): ${results.filter((r) => r.isUp).length} | 🔴 Caídos (DOWN): ${results.filter((r) => !r.isUp).length}`);
     console.table(
